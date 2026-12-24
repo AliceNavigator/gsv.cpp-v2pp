@@ -7,6 +7,10 @@ text sidecar, a TLM-compatible OGG proxy and GGUF/ONNX export tools.
 
 To meet my need for speech synthesis on an idle iGPU while playing Minecraft with the TLM mod.
 
+## Quick start
+
+Windows (integration package): download [here](https://huggingface.co/AliceN/gsv.cpp-v2pp/resolve/main/gsvcpp_v2pp_win64_igpu_full.7z), extract it anywhere and run `start.bat`.
+
 ## Layout
 
 | Path | Contents |
