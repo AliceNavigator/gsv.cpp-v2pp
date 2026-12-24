@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+out/
+logs/
+cache/
+third_party/llama.cpp/
+engine/gsv.cpp/build/
+*.gguf
+*.onnx
+*.wav
+*.ogg
+*.bin

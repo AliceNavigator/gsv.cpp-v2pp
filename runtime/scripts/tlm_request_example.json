@@ -1,0 +1,11 @@
+{
+  "text": "今天的天气很好。",
+  "text_lang": "zh",
+  "ref_audio_path": "ref/reference.wav",
+  "prompt_lang": "auto",
+  "prompt_text": "说不定听到好听的歌，宝宝就不哭了。",
+  "aux_ref_audio_paths": [],
+  "text_split_method": "cut0",
+  "media_type": "ogg",
+  "streaming_mode": true
+}

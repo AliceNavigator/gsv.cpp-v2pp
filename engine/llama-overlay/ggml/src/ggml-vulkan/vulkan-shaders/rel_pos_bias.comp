@@ -1,0 +1,54 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout(push_constant) uniform Params {
+    uint H;
+    uint W;
+    uint B;
+    uint C;
+    uint rel_h;
+    uint rel_w;
+} p;
+
+layout(binding = 0) readonly buffer SrcX { float data_x[]; };
+
+layout(binding = 1) readonly buffer SrcW { float data_w[]; };
+
+layout(binding = 2) writeonly buffer Dst { float data_dst[]; };
+
+void main() {
+
+    const uint wk   = gl_GlobalInvocationID.x;
+    const uint hk   = gl_GlobalInvocationID.y;
+    const uint bq   = gl_GlobalInvocationID.z;
+
+    const uint HW     = p.H * p.W;
+    const uint Wstride = p.rel_h + p.rel_w;
+
+    if (wk >= p.W || hk >= p.H || bq >= p.B * HW) return;
+
+    const uint b     = bq / HW;
+    const uint q_idx = bq % HW;
+    const uint hq    = q_idx / p.W;
+    const uint wq    = q_idx % p.W;
+
+    const uint x_base_hw = b * p.C * HW + q_idx * p.C;
+    const uint x_base_wh = b * p.C * HW + (wq * p.H + hq) * p.C;
+
+    const uint r_h = hq - hk + p.H - 1;
+    const uint r_w = wq - wk + p.W - 1;
+
+    float dot_h = 0.0;
+    float dot_w = 0.0;
+    for (uint ci = 0; ci < p.C; ci++) {
+        dot_h += data_x[x_base_hw + ci] * data_w[ci * Wstride + r_h];
+        dot_w += data_x[x_base_wh + ci] * data_w[ci * Wstride + p.rel_h + r_w];
+    }
+
+    const uint k_idx = hk * p.W + wk;
+
+    data_dst[k_idx + q_idx * HW + b * HW * HW] = dot_h + dot_w;
+}

@@ -1,0 +1,317 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define WARP 32
+#define XS_ROWS 12
+#define XS_HALO 72
+
+layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 1) const uint BM = 128;
+layout (constant_id = 2) const uint BN = 64;
+layout (constant_id = 3) const uint BK = 32;
+layout (constant_id = 4) const uint WM = 64;
+layout (constant_id = 5) const uint WN = 32;
+layout (constant_id = 6) const uint TM = 4;
+layout (constant_id = 7) const uint TN = 4;
+layout (constant_id = 8) const uint WMITER = 2;
+
+const uint BLOCK_SIZE = (BM / WM) * (BN / WN) * WARP;
+
+#define BK_STEP 4
+
+#define WNITER ((WM * WN) / (WARP * TM * TN * WMITER))
+#define WSUBM (WM / WMITER)
+#define WSUBN (WN / WNITER)
+#define SHMEM_STRIDE (BK / 2 + 1)
+
+const uint XS_ROW = BN + XS_HALO;
+const uint A_ITERS = BM * BK / (2 * BLOCK_SIZE);
+
+const uint XE_MAX = (11u * XS_ROW + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+
+layout (binding = 0) readonly buffer W_BUF { uint wu[]; };
+layout (binding = 1) readonly buffer X_BUF { float x[]; };
+layout (binding = 2) readonly buffer B_BUF { float bias[]; };
+layout (binding = 3) readonly buffer R_BUF { float res[]; };
+layout (binding = 4) writeonly buffer D_BUF { float dst[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint OL;
+    uint T;
+    uint IC;
+    uint OC;
+    uint K;
+    uint pad;
+    uint dil;
+    float slope;
+    float in_scale;
+    float in_slope;
+    uint has_bias;
+    uint has_res;
+} p;
+
+shared vec2 buf_a[BM * SHMEM_STRIDE];
+
+shared float xs[XS_ROWS * XS_ROW];
+
+shared uvec2 koff[2][BK / 2];
+
+vec2 pre_a[A_ITERS];
+float pre_x[XE_MAX];
+
+int gT;
+int gKC;
+int gICKC;
+int gdil;
+int gpad;
+uint gROWL;
+
+float leaky(float v, float s) {
+    return (v > 0.0f ? v : 0.0f) + s * (v < 0.0f ? v : 0.0f);
+}
+
+float fold_input(float v) {
+    if (p.in_scale != 1.0f) v *= p.in_scale;
+    if (p.in_slope != 0.0f) v = leaky(v, p.in_slope);
+    return v;
+}
+
+void a_prefetch(uint kb, uint bk) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint oc0 = gl_WorkGroupID.y * BM;
+
+    const uint a_pr  = tid % (BK / 2);
+    const uint a_row = tid / (BK / 2);
+    const uint a_rstride = BLOCK_SIZE / (BK / 2);
+    uint it = 0;
+    for (uint l = a_row; l < BM; l += a_rstride) {
+        vec2 v = vec2(0.0f, 0.0f);
+        const uint oc = oc0 + l;
+        if (oc < p.OC) {
+            const uint j = 2 * a_pr;
+            if (j + 1 < bk) {
+                const uint base = oc * uint(gICKC) + kb + j;
+                v = unpackHalf2x16(wu[base >> 1]);
+            } else if (j < bk) {
+                const uint base = oc * uint(gICKC) + kb + j;
+                v.x = unpackHalf2x16(wu[base >> 1]).x;
+            }
+        }
+        pre_a[it] = v;
+        it++;
+    }
+}
+
+void a_store() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint a_pr  = tid % (BK / 2);
+    const uint a_row = tid / (BK / 2);
+    const uint a_rstride = BLOCK_SIZE / (BK / 2);
+    uint it = 0;
+    for (uint l = a_row; l < BM; l += a_rstride) {
+        buf_a[l * SHMEM_STRIDE + a_pr] = pre_a[it];
+        it++;
+    }
+}
+
+uint koff_of(uint k) {
+    const uint ic = k / uint(gKC);
+    const uint kw = k - ic * uint(gKC);
+    return (ic % XS_ROWS) * XS_ROW + kw * uint(gdil);
+}
+
+void xs_prefetch(uint lo, uint hi) {
+    if (hi < lo) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t0  = gl_WorkGroupID.x * BN;
+
+    const uint total = (hi - lo + 1u) * gROWL;
+    uint e = tid;
+    uint r = e / gROWL;
+    uint j = e - r * gROWL;
+    uint it = 0;
+    while (e < total) {
+        const int xi = int(t0) - gpad + int(j);
+        float v = 0.0f;
+        if (xi >= 0 && xi < gT) {
+            v = fold_input(x[int(lo + r) * gT + xi]);
+        }
+        pre_x[it] = v;
+        it++;
+        e += BLOCK_SIZE;
+        j += BLOCK_SIZE;
+        while (j >= gROWL) {
+            j -= gROWL;
+            r += 1u;
+        }
+    }
+}
+
+void xs_store(uint lo, uint hi) {
+    if (hi < lo) return;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint total = (hi - lo + 1u) * gROWL;
+    uint e = tid;
+    uint r = e / gROWL;
+    uint j = e - r * gROWL;
+    uint slot = (lo + r) % XS_ROWS;
+    uint it = 0;
+    while (e < total) {
+        xs[slot * XS_ROW + j] = pre_x[it];
+        it++;
+        e += BLOCK_SIZE;
+        j += BLOCK_SIZE;
+        while (j >= gROWL) {
+            j -= gROWL;
+            r += 1u;
+            slot += 1u;
+            if (slot >= XS_ROWS) slot -= XS_ROWS;
+        }
+    }
+}
+
+void main() {
+    const uint t0  = gl_WorkGroupID.x * BN;
+    const uint oc0 = gl_WorkGroupID.y * BM;
+
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint warp_i = tid / WARP;
+    const uint tiw = tid % WARP;
+
+    const uint tiwr = tiw % (WSUBM / TM);
+    const uint tiwc = tiw / (WSUBM / TM);
+
+    const uint warp_r = warp_i % (BM / WM);
+    const uint warp_c = warp_i / (BM / WM);
+
+    gT    = int(p.T);
+    gKC   = int(p.K);
+    gICKC = int(p.IC) * gKC;
+    gdil  = int(p.dil);
+    gpad  = int(p.pad);
+    gROWL = BN + (p.K - 1u) * p.dil;
+
+    vec2 sums[WMITER * TM * WNITER * TN / 2];
+    for (uint i = 0; i < WMITER * TM * WNITER * TN / 2; i++) {
+        sums[i] = vec2(0.0f, 0.0f);
+    }
+    vec4 cache_a[WMITER * TM];
+    vec4 cache_b;
+
+    const uint nch = (uint(gICKC) + BK - 1) / BK;
+
+    {
+        const uint bk0 = min(BK, uint(gICKC));
+        a_prefetch(0u, bk0);
+        xs_prefetch(0u, (bk0 - 1u) / uint(gKC));
+        if (tid < BK / 2) {
+            koff[0][tid] = uvec2(koff_of(2u * tid), koff_of(2u * tid + 1u));
+        }
+    }
+
+    uint slot = 0;
+    for (uint c = 0; c < nch; c++) {
+        const uint cb = c * BK;
+        const uint bk = min(BK, uint(gICKC) - cb);
+
+        const uint lo = (c == 0u) ? 0u : ((cb - 1u) / uint(gKC) + 1u);
+        const uint hi = (cb + bk - 1u) / uint(gKC);
+
+        a_store();
+        xs_store(lo, hi);
+
+        if (c + 1 < nch) {
+            const uint ncb = cb + BK;
+            const uint nbk = min(BK, uint(gICKC) - ncb);
+            const uint nlo = (cb + BK - 1u) / uint(gKC) + 1u;
+            const uint nhi = (ncb + nbk - 1u) / uint(gKC);
+            if (tid < BK / 2) {
+                koff[slot ^ 1][tid] = uvec2(koff_of(ncb + 2u * tid),
+                                            koff_of(ncb + 2u * tid + 1u));
+            }
+            barrier();
+
+            a_prefetch(ncb, nbk);
+            xs_prefetch(nlo, nhi);
+        } else {
+            barrier();
+        }
+
+        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+            const uvec2 kv0 = koff[slot][2 * i];
+            const uvec2 kv1 = koff[slot][2 * i + 1];
+
+            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                [[unroll]] for (uint j = 0; j < TM; j++) {
+                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i];
+                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                }
+            }
+
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                    const uint col = warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                    cache_b = vec4(xs[kv0.x + col], xs[kv0.y + col],
+                                   xs[kv1.x + col], xs[kv1.y + col]);
+
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                            const uint si = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                            const vec4 a0 = cache_a[wsir * TM + 2 * cr];
+                            const vec4 a1 = cache_a[wsir * TM + 2 * cr + 1];
+                            vec2 s = sums[si];
+                            s.x = fma(a0.x, cache_b.x, s.x);
+                            s.x = fma(a0.y, cache_b.y, s.x);
+                            s.x = fma(a0.z, cache_b.z, s.x);
+                            s.x = fma(a0.w, cache_b.w, s.x);
+                            s.y = fma(a1.x, cache_b.x, s.y);
+                            s.y = fma(a1.y, cache_b.y, s.y);
+                            s.y = fma(a1.z, cache_b.z, s.y);
+                            s.y = fma(a1.w, cache_b.w, s.y);
+                            sums[si] = s;
+                        }
+                    }
+                }
+            }
+        }
+
+        barrier();
+        slot ^= 1;
+    }
+
+    [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+            const uint dro = oc0 + warp_r * WM + wsir * WSUBM + tiwr * TM;
+            const uint dct = t0 + warp_c * WN + wsic * WSUBN + tiwc * TN;
+            [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                    const uint si = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                    if (dct + cc < p.OL) {
+                        const uint tcol = dct + cc;
+                        const uint ocx = dro + 2 * cr;
+                        if (ocx < p.OC) {
+                            float v = (p.has_bias != 0) ? bias[ocx] : 0.0f;
+                            v += sums[si].x;
+                            if (p.has_res != 0) v += res[int(ocx) * int(p.OL) + int(tcol)];
+                            if (p.slope != 0.0f) v = p.slope < 0.0f ? tanh(v) : leaky(v, p.slope);
+                            dst[int(ocx) * int(p.OL) + int(tcol)] = v;
+                        }
+                        const uint ocy = dro + 2 * cr + 1;
+                        if (ocy < p.OC) {
+                            float v = (p.has_bias != 0) ? bias[ocy] : 0.0f;
+                            v += sums[si].y;
+                            if (p.has_res != 0) v += res[int(ocy) * int(p.OL) + int(tcol)];
+                            if (p.slope != 0.0f) v = p.slope < 0.0f ? tanh(v) : leaky(v, p.slope);
+                            dst[int(ocy) * int(p.OL) + int(tcol)] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

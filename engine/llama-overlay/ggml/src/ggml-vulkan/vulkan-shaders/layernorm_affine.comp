@@ -1,0 +1,65 @@
+#version 450
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#define BLOCK_SIZE 512
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter
+{
+    uint  ne;
+    uint  ne00;
+    float eps;
+    uint  has_r;
+    uint  has_bias;
+} p;
+
+layout(binding = 0) readonly  buffer X    {float data_x[];};
+layout(binding = 1) readonly  buffer R    {float data_r[];};
+layout(binding = 2) readonly  buffer BIAS {float data_bias[];};
+layout(binding = 3) readonly  buffer WB   {float data_wb[];};
+layout(binding = 4) writeonly buffer D    {float data_d[];};
+
+shared vec2 sum[BLOCK_SIZE];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint nrows = p.ne / p.ne00;
+    if (row >= nrows) {
+        return;
+    }
+    const uint base = row * p.ne00;
+
+    sum[tid] = vec2(0.0f, 0.0f);
+
+    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const float xi = data_x[base + i0]
+                       + (p.has_r    != 0u ? data_r[base + i0] : 0.0f)
+                       + (p.has_bias != 0u ? data_bias[i0]    : 0.0f);
+        sum[tid].x += xi;
+        sum[tid].y += xi * xi;
+    }
+
+    barrier();
+    [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sum[tid] += sum[tid + s];
+        }
+        barrier();
+    }
+
+    const float mean = sum[0].x / p.ne00;
+    const float var  = sum[0].y / p.ne00 - mean * mean;
+    const float inv  = inversesqrt(var + p.eps);
+
+    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const float xv = data_x[base + i0]
+                       + (p.has_r    != 0u ? data_r[base + i0] : 0.0f)
+                       + (p.has_bias != 0u ? data_bias[i0]    : 0.0f);
+        data_d[base + i0] = (xv - mean) * inv * data_wb[i0] + data_wb[p.ne00 + i0];
+    }
+}

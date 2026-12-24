@@ -1,0 +1,14 @@
+{
+  "gpt-sovits": {
+    "id": "gpt-sovits",
+    "api_type": "gpt-sovits",
+    "enabled": true,
+    "url": "http://127.0.0.1:9883/tts",
+    "secret_key": "",
+    "ref_audio_path": "ref/reference.wav",
+    "prompt_text": "说不定听到好听的歌，宝宝就不哭了。",
+    "prompt_lang": "auto",
+    "text_split_method": "cut0",
+    "aux_ref_audio_paths": []
+  }
+}

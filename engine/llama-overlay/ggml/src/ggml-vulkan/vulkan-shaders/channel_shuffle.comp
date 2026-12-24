@@ -1,0 +1,31 @@
+#version 450
+
+#include "types.glsl"
+
+layout (push_constant) uniform parameter
+{
+    uint ne;
+    uint FT;
+    uint C;
+    uint G;
+} p;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+    if (idx >= p.ne) {
+        return;
+    }
+
+    const uint pl = idx / p.FT;
+    const uint ft = idx - pl * p.FT;
+    const uint c  = pl % p.C;
+    const uint b  = pl / p.C;
+    const uint ic = (c % p.G) * (p.C / p.G) + c / p.G;
+
+    data_d[idx] = D_TYPE(data_a[(ic + p.C * b) * p.FT + ft]);
+}
